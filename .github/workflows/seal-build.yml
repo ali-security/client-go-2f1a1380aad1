@@ -1,0 +1,132 @@
+name: seal-build
+
+# Upstream k8s.io/client-go (a published staging mirror of kubernetes/kubernetes)
+# ships no GitHub Actions CI; this workflow builds the proxy.golang.org module
+# zip and runs the module's own unit test suite (`go test ./...`), as
+# kubernetes' hack/make-rules/test.sh does for staging/src/k8s.io/client-go.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional go test -run regex; empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.6"
+          cache-dependency-path: go.sum
+
+      - name: Build module zip
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          HELPER="$RUNNER_TEMP/helper"
+          mkdir -p "$HELPER"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+              "fmt"
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              dir, path, version, out := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
+              f, err := os.Create(out)
+              if err != nil {
+                  panic(err)
+              }
+              defer f.Close()
+              if err := zip.CreateFromDir(f, module.Version{Path: path, Version: version}, dir); err != nil {
+                  fmt.Fprintln(os.Stderr, err)
+                  os.Exit(1)
+              }
+          }
+          EOF
+          cd "$HELPER"
+          go mod init example.com/ziphelper
+          go get golang.org/x/mod@v0.24.0
+          go build -o "$RUNNER_TEMP/mkzip" .
+
+          # Copy the tree without .git and drop this seal workflow so it never
+          # ships in the module zip (upstream's own .github files stay).
+          SRC="$RUNNER_TEMP/src"
+          mkdir -p "$SRC"
+          tar -C "$GITHUB_WORKSPACE" --exclude=.git -cf - . | tar -C "$SRC" -xf -
+          rm -f "$SRC/.github/workflows/seal-build.yml"
+          if [ -z "$(ls -A "$SRC/.github/workflows")" ]; then rmdir "$SRC/.github/workflows"; fi
+
+          mkdir -p "$RUNNER_TEMP/dist"
+          "$RUNNER_TEMP/mkzip" "$SRC" k8s.io/client-go v0.35.1 "$RUNNER_TEMP/dist/v0.35.1.zip"
+          ls -l "$RUNNER_TEMP/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/dist/v0.35.1.zip
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.6"
+          cache-dependency-path: go.sum
+
+      - name: Download modules
+        env:
+          GOTOOLCHAIN: local
+        run: go mod download
+
+      - name: Test
+        env:
+          GOTOOLCHAIN: local
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          ARGS=(-v -count=1 -timeout=30m)
+          if [ -n "$TEST_FILTER" ]; then
+            ARGS+=(-run "$TEST_FILTER")
+          fi
+          set +e
+          go test "${ARGS[@]}" ./... > "$RUNNER_TEMP/test.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/test.log"
+          echo
+          echo "==================== TEST SUMMARY ===================="
+          echo "--- package results ---"
+          awk '/^(ok|FAIL)[[:space:]]/' "$RUNNER_TEMP/test.log"
+          echo "--- failed tests ---"
+          awk '/^[[:space:]]*--- FAIL:/ {print; n++} END {if (!n) print "(none)"}' "$RUNNER_TEMP/test.log"
+          echo "--- skipped tests (with reason) ---"
+          awk '/^[[:space:]]*--- SKIP:/ {print; getline; print "      reason: " $0}' "$RUNNER_TEMP/test.log"
+          pass=$(awk '/^[[:space:]]*--- PASS:/ {n++} END {print n+0}' "$RUNNER_TEMP/test.log")
+          fail=$(awk '/^[[:space:]]*--- FAIL:/ {n++} END {print n+0}' "$RUNNER_TEMP/test.log")
+          skip=$(awk '/^[[:space:]]*--- SKIP:/ {n++} END {print n+0}' "$RUNNER_TEMP/test.log")
+          pkgok=$(awk '/^ok[[:space:]]/ {n++} END {print n+0}' "$RUNNER_TEMP/test.log")
+          pkgfail=$(awk '/^FAIL[[:space:]]/ {n++} END {print n+0}' "$RUNNER_TEMP/test.log")
+          echo "packages: ok=${pkgok} failed=${pkgfail}"
+          echo "tests (incl. subtests): passed=${pass} failed=${fail} skipped=${skip}"
+          echo "go test exit code: ${rc}"
+          exit $rc
